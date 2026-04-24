@@ -1,24 +1,9 @@
 """
-Premiere Pro Media Checker
-===========================
-Scans a .prproj file and reports which media files are missing
-from the project folder — so you can consolidate everything before
-archiving or cleaning up.
-
-Usage:
-    python check_premiere_media.py "C:\\Projects\\MyFilm\\project\\MyFilm.prproj"
-
-    Optional flags:
-    --folder "C:\\Projects\\MyFilm"   Override the folder to check against
-                                      (default: parent folder of the .prproj file)
-    --out "C:\\Reports"               Where to save the HTML/TXT report
-                                      (default: same folder as .prproj)
-    --format html|txt|both            Report format (default: html)
-    --deep                            Also search subfolders of the project folder
-                                      for files that exist but are in the wrong place
+clapper — Premiere Pro Media Checker
+======================================
+Double-click to run. The script will walk you through everything.
 """
 
-import argparse
 import gzip
 import os
 import pathlib
@@ -532,99 +517,214 @@ def generate_html_report(
 
 
 # ---------------------------------------------------------------------------
-# 4. CLI ENTRY POINT
+# 4. INTERACTIVE HELPERS
+# ---------------------------------------------------------------------------
+
+DIVIDER = "─" * 60
+
+def _banner():
+    print()
+    print("=" * 60)
+    print("   🎬  clapper — Premiere Pro Media Checker")
+    print("=" * 60)
+    print()
+
+def _pause_and_exit(message: str = ""):
+    """Print a message, wait for Enter, then exit — so the terminal
+    doesn't vanish immediately on double-click."""
+    if message:
+        print(f"\n  {message}")
+    print()
+    input("  Press Enter to close … ")
+    sys.exit(0)
+
+def _ask(prompt: str, default: str = "") -> str:
+    """Print a prompt and return stripped input. Re-prompts on empty."""
+    hint = f"  [default: {default}]" if default else ""
+    while True:
+        try:
+            value = input(f"  {prompt}{hint}\n  > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            _pause_and_exit("Cancelled.")
+        if value:
+            return value
+        if default:
+            return default
+        print("  (cannot be empty — please try again)\n")
+
+def _ask_yn(prompt: str, default: bool = False) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        try:
+            raw = input(f"  {prompt} [{hint}]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            _pause_and_exit("Cancelled.")
+        if raw == "":
+            return default
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print("  Please type y or n.\n")
+
+def _ask_choice(prompt: str, choices: list[tuple[str, str]], default: str) -> str:
+    """
+    choices = [("1", "html  — open in browser, printable"),  ...]
+    Returns the key of the chosen option.
+    """
+    print(f"  {prompt}")
+    for key, label in choices:
+        marker = " (default)" if key == default else ""
+        print(f"    {key}) {label}{marker}")
+    while True:
+        try:
+            raw = input("  > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            _pause_and_exit("Cancelled.")
+        if raw == "":
+            return default
+        if raw in {k for k, _ in choices}:
+            return raw
+        print(f"  Please enter one of: {', '.join(k for k, _ in choices)}\n")
+
+
+# ---------------------------------------------------------------------------
+# 5. INTERACTIVE ENTRY POINT
 # ---------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Check which media files referenced by a Premiere Pro project "
-                    "are missing from the project folder.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__,
-    )
-    parser.add_argument("prproj", help="Path to the .prproj file")
-    parser.add_argument(
-        "--folder", "-f",
-        default=None,
-        help="Project folder to check against (default: parent of .prproj)",
-    )
-    parser.add_argument(
-        "--out", "-o",
-        default=None,
-        help="Directory to save the report (default: same as .prproj)",
-    )
-    parser.add_argument(
-        "--format",
-        choices=["html", "txt", "both"],
-        default="html",
-        help="Report format (default: html)",
-    )
-    parser.add_argument(
-        "--deep",
-        action="store_true",
-        help="Search all subfolders when looking for misplaced files",
-    )
-    args = parser.parse_args()
+    _banner()
 
-    # --- Validate input ---
-    prproj = os.path.abspath(args.prproj)
-    if not os.path.isfile(prproj):
-        sys.exit(f"[ERROR] File not found: {prproj}")
-    if not prproj.lower().endswith(".prproj"):
-        print(f"[WARN]  File does not end in .prproj — proceeding anyway.")
+    # ── Step 1: .prproj path ─────────────────────────────────────────────────
+    print(DIVIDER)
+    print("  STEP 1 of 4 — Premiere Pro project file")
+    print(DIVIDER)
+    print("  Drag your .prproj file onto this window and press Enter,")
+    print("  or type the full path manually.\n")
 
-    project_folder = os.path.abspath(args.folder) if args.folder else os.path.dirname(prproj)
-    if not os.path.isdir(project_folder):
-        sys.exit(f"[ERROR] Folder not found: {project_folder}")
-
-    out_dir = os.path.abspath(args.out) if args.out else os.path.dirname(prproj)
-    os.makedirs(out_dir, exist_ok=True)
+    while True:
+        raw_prproj = _ask("Path to .prproj file")
+        # Windows drag-and-drop wraps paths in quotes — strip them
+        prproj = os.path.abspath(raw_prproj.strip('"').strip("'"))
+        if not os.path.isfile(prproj):
+            print(f"\n  ✗  File not found:\n     {prproj}\n  Please try again.\n")
+            continue
+        if not prproj.lower().endswith(".prproj"):
+            if not _ask_yn(f"  File doesn't end in .prproj — continue anyway?", default=False):
+                continue
+        break
 
     proj_stem = pathlib.Path(prproj).stem
-    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_name = f"media_check_{proj_stem}_{ts_tag}"
+    default_folder = str(pathlib.Path(prproj).parent.parent)  # one level above /project/
+    print(f"\n  ✓  Found: {prproj}\n")
 
-    # --- Run checks ---
-    print(f"\n  Project : {prproj}")
-    print(f"  Folder  : {project_folder}")
-    print(f"  Deep    : {args.deep}\n")
+    # ── Step 2: Project root folder ──────────────────────────────────────────
+    print(DIVIDER)
+    print("  STEP 2 of 4 — Project root folder to check against")
+    print(DIVIDER)
+    print("  This is the folder that should contain ALL your media.")
+    print("  Tip: drag the folder onto this window.\n")
+    print(f"  Suggested (parent of your .prproj): {default_folder}\n")
+
+    while True:
+        raw_folder = _ask("Project folder", default=default_folder)
+        project_folder = os.path.abspath(raw_folder.strip('"').strip("'"))
+        if os.path.isdir(project_folder):
+            break
+        print(f"\n  ✗  Folder not found:\n     {project_folder}\n  Please try again.\n")
+
+    print(f"\n  ✓  Folder: {project_folder}\n")
+
+    # ── Step 3: Options ──────────────────────────────────────────────────────
+    print(DIVIDER)
+    print("  STEP 3 of 4 — Options")
+    print(DIVIDER)
+
+    deep = _ask_yn("  Search ALL subfolders for misplaced files? (recommended)", default=True)
+    print()
+
+    fmt = _ask_choice(
+        "Report format?",
+        choices=[
+            ("1", "HTML  — opens in browser, great for printing"),
+            ("2", "TXT   — plain text, works everywhere"),
+            ("3", "Both"),
+        ],
+        default="1",
+    )
+    fmt_map = {"1": "html", "2": "txt", "3": "both"}
+    report_format = fmt_map[fmt]
+    print()
+
+    default_out = str(pathlib.Path(prproj).parent)
+    print(f"  Where to save the report?")
+    print(f"  Default: {default_out}\n")
+    raw_out = _ask("Report output folder", default=default_out)
+    out_dir = os.path.abspath(raw_out.strip('"').strip("'"))
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"\n  ✓  Report will be saved to: {out_dir}\n")
+
+    # ── Step 4: Run ──────────────────────────────────────────────────────────
+    print(DIVIDER)
+    print("  STEP 4 of 4 — Running checks")
+    print(DIVIDER)
+    print()
+    print(f"  Project      : {prproj}")
+    print(f"  Check folder : {project_folder}")
+    print(f"  Deep scan    : {deep}")
+    print(f"  Format       : {report_format}")
+    print()
 
     print("  Parsing .prproj …")
     media_paths = extract_media_paths(prproj)
-    print(f"  Found {len(media_paths)} media reference(s).\n")
+    print(f"  Found {len(media_paths)} media reference(s).")
 
     if not media_paths:
-        print("  No media paths found in the project file.")
-        print("  This can happen if the project is empty or uses an unsupported format.")
-        sys.exit(0)
+        _pause_and_exit(
+            "No media paths found in the project file.\n"
+            "  The project may be empty or use an unsupported format."
+        )
 
-    print("  Classifying files …")
-    classification = classify_paths(media_paths, project_folder, args.deep)
+    print("  Classifying files …\n")
+    classification = classify_paths(media_paths, project_folder, deep)
 
     n_p = len(classification["present"])
     n_e = len(classification["external"])
     n_w = len(classification["wrong_place"])
     n_m = len(classification["missing"])
 
-    print(f"\n  ✅  Present      : {n_p}")
-    print(f"  ⚠️   External     : {n_e}")
-    print(f"  🔄  Wrong place  : {n_w}")
-    print(f"  ❌  Missing      : {n_m}")
+    print(f"  ✅  Present      : {n_p}  (inside project folder — all good)")
+    print(f"  ⚠️   External     : {n_e}  (on disk but outside project folder)")
+    print(f"  🔄  Wrong place  : {n_w}  (inside folder but path is stale)")
+    print(f"  ❌  Missing      : {n_m}  (cannot be found anywhere)")
     print()
 
-    # --- Generate report(s) ---
-    if args.format in ("html", "both"):
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_name = f"clapper_{proj_stem}_{ts_tag}"
+
+    if report_format in ("html", "both"):
         generate_html_report(
             prproj, project_folder, classification,
             os.path.join(out_dir, base_name + ".html"),
         )
-    if args.format in ("txt", "both"):
+    if report_format in ("txt", "both"):
         generate_txt_report(
             prproj, project_folder, classification,
             os.path.join(out_dir, base_name + ".txt"),
         )
 
-    print("\n  Done.\n")
+    n_issues = n_e + n_w + n_m
+    if n_issues == 0:
+        summary = "All media is present inside the project folder. You're good to go! ✅"
+    else:
+        summary = (
+            f"{n_issues} file(s) need attention — see the report for details."
+        )
+
+    _pause_and_exit(f"Done.  {summary}")
 
 
 if __name__ == "__main__":
