@@ -1,5 +1,5 @@
 """
-clapper — Premiere Pro Media Checker
+Premiere Pro Media Checker
 ======================================
 Double-click to run. The script will walk you through everything.
 """
@@ -140,66 +140,131 @@ def extract_media_paths(prproj_path: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 2. CHECK WHICH FILES ARE PRESENT / MISSING
+# 2. ROOT DETECTION & CLASSIFICATION
 # ---------------------------------------------------------------------------
 
-def build_index(project_folder: str, deep: bool) -> dict[str, str]:
+# Subfolder names we recognise as "known media homes" — used for display only
+KNOWN_MEDIA_FOLDERS = {"raw", "assets", "audio", "music", "sfx", "graphics",
+                        "photos", "images", "footage", "video", "b-roll", "broll",
+                        "motion", "ae", "after effects", "vfx", "exports", "export"}
+
+# Premiere's own internal subfolders — never count files here as "project media"
+PREMIERE_INTERNAL = {
+    "adobe premiere pro audio previews",
+    "adobe premiere pro auto-save",
+    "adobe premiere pro captured audio",
+    "adobe premiere pro captured video",
+    "adobe premiere pro preview files",
+    "peak files",
+    "caches",
+    "media cache",
+    "media cache files",
+}
+
+
+def detect_project_root(prproj_path: str) -> pathlib.Path:
     """
-    Build a filename → full_path index of every media file inside
-    project_folder (optionally recursive).
+    Walk up from the .prproj file to find the project root.
+
+    Strategy:
+      - The .prproj typically lives inside a subfolder called 'Project'
+        (or 'project', 'Premiere', 'PP', etc.) one level below the root.
+      - We walk up at most 3 levels and stop at the first directory that
+        contains at least one of the known media folder names (RAW, Assets…)
+        OR whose immediate parent looks like a projects collection.
+      - Fallback: parent of the .prproj's parent (i.e. two levels up).
     """
-    index: dict[str, str] = {}
-    folder = pathlib.Path(project_folder)
-    walker = folder.rglob("*") if deep else folder.glob("*")
-    for p in walker:
-        if p.is_file() and p.suffix.lower() in MEDIA_EXTENSIONS:
-            # Store by lowercase filename for case-insensitive matching
-            key = p.name.lower()
-            if key not in index:
-                index[key] = str(p)
+    prproj = pathlib.Path(prproj_path).resolve()
+    search_start = prproj.parent  # e.g. …/Blackmagic Test/Project
+
+    # Walk up up to 4 levels
+    candidate = search_start
+    for _ in range(4):
+        child_names = {p.name.lower() for p in candidate.iterdir() if p.is_dir()}
+        # If this folder contains any known media subfolders, it's the root
+        if child_names & KNOWN_MEDIA_FOLDERS:
+            return candidate
+        parent = candidate.parent
+        if parent == candidate:
+            break
+        candidate = parent
+
+    # Fallback: one level above the .prproj's containing folder
+    return search_start.parent
+
+
+def build_index(root: pathlib.Path) -> dict[str, list[pathlib.Path]]:
+    """
+    Recursively index every media file under root, skipping Premiere's own
+    internal cache/preview folders.
+    Returns filename.lower() → [list of Path objects] (there can be duplicates).
+    """
+    index: dict[str, list[pathlib.Path]] = defaultdict(list)
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        # Skip Premiere internal folders
+        parts_lower = {part.lower() for part in p.parts}
+        if parts_lower & PREMIERE_INTERNAL:
+            continue
+        if p.suffix.lower() in MEDIA_EXTENSIONS:
+            index[p.name.lower()].append(p)
     return index
+
+
+def _subfolder_label(file_path: pathlib.Path, root: pathlib.Path) -> str:
+    """Return the top-level subfolder name relative to root, e.g. 'RAW' or 'Assets'."""
+    try:
+        rel = file_path.relative_to(root)
+        parts = rel.parts
+        return parts[0] if len(parts) > 1 else "(root)"
+    except ValueError:
+        return "?"
 
 
 def classify_paths(
     media_paths: list[str],
-    project_folder: str,
-    deep: bool,
+    root: pathlib.Path,
 ) -> dict:
     """
-    Returns a dict with:
-        present  – file is inside project_folder (correct)
-        external – file exists on disk but outside project_folder
-        missing  – file not found anywhere on disk
-        wrong_place – file exists somewhere inside project_folder
-                       but the path stored in the project is different
-    """
-    pf = pathlib.Path(project_folder).resolve()
-    file_index = build_index(project_folder, deep)
+    Classify every path the project references against the project root.
 
-    result = {
+    Categories:
+        present     – exact path exists AND is inside root  ✅
+        external    – exact path exists but is OUTSIDE root ⚠️
+        wrong_place – file not at stored path, but a file with the same name
+                      WAS found inside root (path is stale / moved)         🔄
+        missing     – file not found anywhere on disk                       ❌
+    """
+    file_index = build_index(root)
+
+    result: dict[str, list] = {
         "present": [],
         "external": [],
+        "wrong_place": [],
         "missing": [],
-        "wrong_place": [],   # exists in folder but stored path is stale
     }
 
     for raw_path in media_paths:
         p = pathlib.Path(raw_path)
-        filename_key = p.name.lower()
+        key = p.name.lower()
 
-        # Does the exact path exist?
         if p.exists():
             try:
-                p.resolve().relative_to(pf)
-                result["present"].append(raw_path)
+                p.resolve().relative_to(root)
+                result["present"].append({
+                    "path": raw_path,
+                    "subfolder": _subfolder_label(p.resolve(), root),
+                })
             except ValueError:
                 result["external"].append(raw_path)
         else:
-            # File doesn't exist at the stored path — is it somewhere in the folder?
-            if filename_key in file_index:
+            matches = file_index.get(key, [])
+            if matches:
                 result["wrong_place"].append({
                     "original": raw_path,
-                    "found_at": file_index[filename_key],
+                    "found_at": str(matches[0]),
+                    "subfolder": _subfolder_label(matches[0], root),
                 })
             else:
                 result["missing"].append(raw_path)
@@ -248,12 +313,17 @@ def generate_txt_report(
                 lines.append(f"  • {item_fn(item) if item_fn else _fmt_path(item)}")
         lines.append("")
 
-    section("✅  PRESENT — inside project folder", classification["present"])
-    section("⚠️   EXTERNAL — exists on disk but outside project folder",
+    section("✅  PRESENT — inside project root",
+            classification["present"],
+            item_fn=lambda x: f"[{x['subfolder']}]  {_fmt_path(x['path'])}")
+    section("⚠️   EXTERNAL — exists on disk but outside project root",
             classification["external"])
-    section("🔄  WRONG PLACE — file found inside folder but path is stale",
+    section("🔄  WRONG PLACE — file found inside root but stored path is stale",
             classification["wrong_place"],
-            item_fn=lambda x: f"{_fmt_path(x['original'])}\n      → found at: {_fmt_path(x['found_at'])}")
+            item_fn=lambda x: (
+                f"{_fmt_path(x['original'])}\n"
+                f"      → found at [{x['subfolder']}]: {_fmt_path(x['found_at'])}"
+            ))
     section("❌  MISSING — cannot be found anywhere",
             classification["missing"])
 
@@ -288,12 +358,22 @@ def generate_html_report(
             return '<tr><td colspan="3" class="empty">— none —</td></tr>'
         html_rows = []
         for item in items:
-            if kind == "wrong_place":
-                orig = item["original"]
-                found = item["found_at"]
+            if kind == "present":
+                name = pathlib.Path(item["path"]).name
+                badge = f'<span class="badge">{item["subfolder"]}</span>'
                 html_rows.append(
                     f'<tr>'
-                    f'<td><span class="fname">{pathlib.Path(orig).name}</span></td>'
+                    f'<td><span class="fname">{name}</span> {badge}</td>'
+                    f'<td class="path" colspan="2">{item["path"]}</td>'
+                    f'</tr>'
+                )
+            elif kind == "wrong_place":
+                orig = item["original"]
+                found = item["found_at"]
+                badge = f'<span class="badge">{item["subfolder"]}</span>'
+                html_rows.append(
+                    f'<tr>'
+                    f'<td><span class="fname">{pathlib.Path(orig).name}</span> {badge}</td>'
                     f'<td class="path old">{orig}</td>'
                     f'<td class="path new">Found at:<br>{found}</td>'
                     f'</tr>'
@@ -417,6 +497,17 @@ def generate_html_report(
   }}
   tr:hover td {{ background: #1e1e2e; }}
   .fname {{ font-weight: 600; color: #f1f5f9; }}
+  .badge {{
+    display: inline-block;
+    background: #2d2d3f;
+    color: #94a3b8;
+    border-radius: 4px;
+    padding: 1px 7px;
+    font-size: 0.7rem;
+    font-family: "Cascadia Code", "Consolas", monospace;
+    vertical-align: middle;
+    margin-left: 4px;
+  }}
   .path {{ color: #94a3b8; font-family: "Cascadia Code", "Consolas", monospace;
             font-size: 0.75rem; word-break: break-all; }}
   .path.old {{ color: #fca5a5; }}
@@ -448,7 +539,7 @@ def generate_html_report(
     <div class="value">{prproj_path}</div>
   </div>
   <div class="meta-card">
-    <div class="label">Checked Against Folder</div>
+    <div class="label">Project Root (auto-detected)</div>
     <div class="value">{project_folder}</div>
   </div>
   <div class="meta-card">
@@ -465,7 +556,7 @@ def generate_html_report(
 </div>
 
 <section>
-  <h2 class="green">✅ Present — inside project folder ({n_present})</h2>
+  <h2 class="green">✅ Present — inside project root ({n_present})</h2>
   <table>
     <tr><th>File name</th><th>Full path</th></tr>
     {rows(classification['present'], 'present')}
@@ -473,10 +564,10 @@ def generate_html_report(
 </section>
 
 <section>
-  <h2 class="orange">⚠️ External — exists on disk but outside project folder ({n_external})</h2>
+  <h2 class="orange">⚠️ External — on disk but outside project root ({n_external})</h2>
   <p style="font-size:0.8rem;color:#94a3b8;margin-bottom:10px;">
-    These files exist but are stored elsewhere on your machine.
-    Copy them into the project folder and relink in Premiere.
+    These files exist on your machine but live outside the project root.
+    Copy them in and relink in Premiere.
   </p>
   <table>
     <tr><th>File name</th><th>Current location</th></tr>
@@ -485,10 +576,10 @@ def generate_html_report(
 </section>
 
 <section>
-  <h2 class="blue">🔄 Wrong Place — found inside folder but path is stale ({n_wrong})</h2>
+  <h2 class="blue">🔄 Wrong Place — found inside root but stored path is stale ({n_wrong})</h2>
   <p style="font-size:0.8rem;color:#94a3b8;margin-bottom:10px;">
-    Premiere still points to the old path.
-    Use Premiere's "Link Media" to repoint to the found location.
+    The file exists somewhere inside your project root, but Premiere still
+    points to the old path. Use Premiere's <strong>Link Media</strong> to repoint.
   </p>
   <table>
     <tr><th>File name</th><th>Stored path (stale)</th><th>Actual location found</th></tr>
@@ -499,8 +590,8 @@ def generate_html_report(
 <section>
   <h2 class="red">❌ Missing — cannot be found anywhere ({n_missing})</h2>
   <p style="font-size:0.8rem;color:#94a3b8;margin-bottom:10px;">
-    These files are not on disk. They may have been deleted or were
-    never copied in. You'll need to recover them from backups or re-download.
+    These files are not on disk at all. They may have been deleted or were
+    never copied into the project. Recover from backups or re-download.
   </p>
   <table>
     <tr><th>File name</th><th>Last known path</th></tr>
@@ -525,7 +616,7 @@ DIVIDER = "─" * 60
 def _banner():
     print()
     print("=" * 60)
-    print("   🎬  clapper — Premiere Pro Media Checker")
+    print("   🎬  Premiere Pro Media Checker")
     print("=" * 60)
     print()
 
@@ -600,7 +691,7 @@ def main():
 
     # ── Step 1: .prproj path ─────────────────────────────────────────────────
     print(DIVIDER)
-    print("  STEP 1 of 4 — Premiere Pro project file")
+    print("  STEP 1 of 3 — Premiere Pro project file")
     print(DIVIDER)
     print("  Drag your .prproj file onto this window and press Enter,")
     print("  or type the full path manually.\n")
@@ -613,38 +704,52 @@ def main():
             print(f"\n  ✗  File not found:\n     {prproj}\n  Please try again.\n")
             continue
         if not prproj.lower().endswith(".prproj"):
-            if not _ask_yn(f"  File doesn't end in .prproj — continue anyway?", default=False):
+            if not _ask_yn("  File doesn't end in .prproj — continue anyway?", default=False):
                 continue
         break
 
     proj_stem = pathlib.Path(prproj).stem
-    default_folder = str(pathlib.Path(prproj).parent.parent)  # one level above /project/
     print(f"\n  ✓  Found: {prproj}\n")
 
-    # ── Step 2: Project root folder ──────────────────────────────────────────
-    print(DIVIDER)
-    print("  STEP 2 of 4 — Project root folder to check against")
-    print(DIVIDER)
-    print("  This is the folder that should contain ALL your media.")
-    print("  Tip: drag the folder onto this window.\n")
-    print(f"  Suggested (parent of your .prproj): {default_folder}\n")
+    # ── Auto-detect project root ─────────────────────────────────────────────
+    auto_root = detect_project_root(prproj)
+    print(f"  📁  Auto-detected project root: {auto_root}")
 
-    while True:
-        raw_folder = _ask("Project folder", default=default_folder)
-        project_folder = os.path.abspath(raw_folder.strip('"').strip("'"))
-        if os.path.isdir(project_folder):
-            break
-        print(f"\n  ✗  Folder not found:\n     {project_folder}\n  Please try again.\n")
+    # Show what subfolders were found there
+    try:
+        subfolders = sorted(
+            p.name for p in auto_root.iterdir()
+            if p.is_dir() and p.name.lower() not in {
+                "adobe premiere pro audio previews",
+                "adobe premiere pro auto-save",
+                "adobe premiere pro captured audio",
+            }
+        )
+        if subfolders:
+            print(f"      Subfolders found: {', '.join(subfolders)}")
+    except PermissionError:
+        pass
 
-    print(f"\n  ✓  Folder: {project_folder}\n")
-
-    # ── Step 3: Options ──────────────────────────────────────────────────────
-    print(DIVIDER)
-    print("  STEP 3 of 4 — Options")
-    print(DIVIDER)
-
-    deep = _ask_yn("  Search ALL subfolders for misplaced files? (recommended)", default=True)
     print()
+    if not _ask_yn("  Is this the correct root folder?", default=True):
+        print()
+        print("  Enter the correct root folder (the top-level project folder")
+        print("  that contains RAW, Assets, Project, etc.).\n")
+        while True:
+            raw_folder = _ask("Project root folder")
+            project_root = pathlib.Path(raw_folder.strip('"').strip("'")).resolve()
+            if project_root.is_dir():
+                break
+            print(f"\n  ✗  Folder not found:\n     {project_root}\n  Please try again.\n")
+    else:
+        project_root = auto_root
+
+    print(f"\n  ✓  Root: {project_root}\n")
+
+    # ── Step 2: Options ───────────────────────────────────────────────────────
+    print(DIVIDER)
+    print("  STEP 2 of 3 — Options")
+    print(DIVIDER)
 
     fmt = _ask_choice(
         "Report format?",
@@ -659,7 +764,7 @@ def main():
     report_format = fmt_map[fmt]
     print()
 
-    default_out = str(pathlib.Path(prproj).parent)
+    default_out = str(pathlib.Path(prproj).parent.parent)
     print(f"  Where to save the report?")
     print(f"  Default: {default_out}\n")
     raw_out = _ask("Report output folder", default=default_out)
@@ -667,15 +772,14 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     print(f"\n  ✓  Report will be saved to: {out_dir}\n")
 
-    # ── Step 4: Run ──────────────────────────────────────────────────────────
+    # ── Step 3: Run ───────────────────────────────────────────────────────────
     print(DIVIDER)
-    print("  STEP 4 of 4 — Running checks")
+    print("  STEP 3 of 3 — Running checks")
     print(DIVIDER)
     print()
-    print(f"  Project      : {prproj}")
-    print(f"  Check folder : {project_folder}")
-    print(f"  Deep scan    : {deep}")
-    print(f"  Format       : {report_format}")
+    print(f"  Project   : {prproj}")
+    print(f"  Root      : {project_root}")
+    print(f"  Format    : {report_format}")
     print()
 
     print("  Parsing .prproj …")
@@ -688,41 +792,40 @@ def main():
             "  The project may be empty or use an unsupported format."
         )
 
+    print("  Indexing project root …")
     print("  Classifying files …\n")
-    classification = classify_paths(media_paths, project_folder, deep)
+    classification = classify_paths(media_paths, project_root)
 
     n_p = len(classification["present"])
     n_e = len(classification["external"])
     n_w = len(classification["wrong_place"])
     n_m = len(classification["missing"])
 
-    print(f"  ✅  Present      : {n_p}  (inside project folder — all good)")
-    print(f"  ⚠️   External     : {n_e}  (on disk but outside project folder)")
-    print(f"  🔄  Wrong place  : {n_w}  (inside folder but path is stale)")
+    print(f"  ✅  Present      : {n_p}  (found inside project root)")
+    print(f"  ⚠️   External     : {n_e}  (on disk but outside project root)")
+    print(f"  🔄  Wrong place  : {n_w}  (inside root but path is stale)")
     print(f"  ❌  Missing      : {n_m}  (cannot be found anywhere)")
     print()
 
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_name = f"clapper_{proj_stem}_{ts_tag}"
+    base_name = f"Premiere_Media_Checker_{proj_stem}_{ts_tag}"
 
     if report_format in ("html", "both"):
         generate_html_report(
-            prproj, project_folder, classification,
+            prproj, str(project_root), classification,
             os.path.join(out_dir, base_name + ".html"),
         )
     if report_format in ("txt", "both"):
         generate_txt_report(
-            prproj, project_folder, classification,
+            prproj, str(project_root), classification,
             os.path.join(out_dir, base_name + ".txt"),
         )
 
     n_issues = n_e + n_w + n_m
     if n_issues == 0:
-        summary = "All media is present inside the project folder. You're good to go! ✅"
+        summary = "All media is inside the project root. You're good to go! ✅"
     else:
-        summary = (
-            f"{n_issues} file(s) need attention — see the report for details."
-        )
+        summary = f"{n_issues} file(s) need attention — see the report for details."
 
     _pause_and_exit(f"Done.  {summary}")
 
